@@ -1,0 +1,47 @@
+name: Render whiteboard
+
+on:
+  schedule:
+    - cron: "30 11 * * *"   # 03:30 PST / 04:30 PDT, before the Kindle wakes at 05:00
+  workflow_dispatch: {}      # "Run workflow" button for manual runs
+  push:
+    branches: [main]
+    paths: ["content/**", "render/**"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: render
+  cancel-in-progress: true
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install fonts
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk fonts-noto-cjk-extra
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Render today and tomorrow
+        run: |
+          pip install -q pillow
+          python render/render.py --days 3 --out out
+
+      # Images live on an orphan "images" branch that is force-pushed every day,
+      # so the repo history doesn't grow with PNGs.
+      - name: Publish to images branch
+        run: |
+          cd out
+          git init -q -b images
+          git config user.name "whiteboard-bot"
+          git config user.email "whiteboard-bot@users.noreply.github.com"
+          mkdir -p board && mv *.png board/
+          git add board
+          git commit -q -m "Render $(TZ=America/Los_Angeles date +%F)"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" images
