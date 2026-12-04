@@ -7,6 +7,7 @@
 #   turns Wi-Fi off, shows today's question, goes back to sleep.
 # - Power button: wakes and flips question <-> answer.
 # - If the download fails, it uses whatever images are already in /mnt/us/board.
+# - Updates itself from GitHub during the daily sync.
 # - To exit: hold the power button ~15s to restart the Kindle.
 BASE_URL="https://raw.githubusercontent.com/mindyweng/kindle-board/images/board"
 FBINK=/mnt/us/libkh/bin/fbink
@@ -52,8 +53,10 @@ sync_images() {
     done
   done
   rm -f "$DIR/.dl.png"
+  self_update
   wifi_off
   log "sync: downloaded $ok files"
+  if [ "$UPDATED" = 1 ]; then log "restarting with new script"; exec /bin/sh "$SELF"; fi
   # keep only the last ~10 days of images
   find "$DIR" -name '20??-??-??-*.png' -mtime +10 -exec rm -f {} \; 2>/dev/null
 }
@@ -72,21 +75,32 @@ find_rtc() {
 }
 
 # Sleep until $1 (epoch seconds). Returns early if the power button wakes us.
+# If the Kindle refuses to suspend, retry instead of giving up for the day.
 sleep_until() {
-  target=$1; RTC=$(find_rtc)
-  if [ -n "$RTC" ]; then
+  target=$1; RTC=$(find_rtc); fails=0
+  while [ $(date +%s) -lt $(( target - 5 )) ]; do
+    if [ -z "$RTC" ]; then log "no writable rtc, waiting awake"; sleep 60; continue; fi
     echo 0 > $RTC/wakealarm
     echo $(( $(cat $RTC/since_epoch) + target - $(date +%s) )) > $RTC/wakealarm
-    sync; sleep 2
+    sync; sleep 1
     t0=$(date +%s)
     echo mem > /sys/power/state 2>> "$LOG"
     t1=$(date +%s)
-    [ $(( t1 - t0 )) -ge 5 ] && return
-    log "suspend failed (rtc=$RTC), waiting awake"
-  else
-    log "no writable rtc, waiting awake"
+    [ $(( t1 - t0 )) -ge 4 ] && return     # we really slept: alarm or button woke us
+    fails=$((fails+1)); [ $fails -le 3 ] || [ $((fails % 20)) -eq 0 ] && log "suspend failed ($fails), retrying"
+    sleep 5
+  done
+}
+
+# Self-update: if the script in the repo changed, swap it in and restart.
+SELF=/mnt/us/documents/whiteboard.sh
+SCRIPT_URL="https://raw.githubusercontent.com/mindyweng/kindle-board/main/kindle/whiteboard.sh"
+self_update() {
+  curl -fsS --max-time 60 -o "$DIR/.new.sh" "$SCRIPT_URL" 2>> "$LOG" || return
+  if sh -n "$DIR/.new.sh" 2>/dev/null && grep -q "^# Name: Whiteboard" "$DIR/.new.sh" && ! cmp -s "$DIR/.new.sh" "$SELF"; then
+    cp "$DIR/.new.sh" "$SELF"; UPDATED=1; log "self-update: new script installed"
   fi
-  while [ $(date +%s) -lt $target ]; do sleep 60; done
+  rm -f "$DIR/.new.sh"
 }
 
 run() {
@@ -100,7 +114,7 @@ run() {
   while true; do
     show
     trim_log
-    sleep 3
+    sleep 1
     target=$(( $(date +%s) + $(secs_to_wake) ))
     sleep_until $target
     if [ $(date +%s) -ge $(( target - 60 )) ]; then
@@ -108,7 +122,6 @@ run() {
       sync_images
     else
       [ "$SLOT" = am ] && SLOT=pm || SLOT=am; log "wake: button -> $SLOT"
-      sleep 2
     fi
   done
 }
